@@ -29,6 +29,7 @@ license:
 from __future__ import annotations
 
 import importlib
+import math
 from io import BytesIO, StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -252,6 +253,146 @@ def test_import_solid_trace_3dface(
     bbox = result[0].bounding_box()
     assert tuple(bbox.min) == pytest.approx(bbox_min)
     assert tuple(bbox.max) == pytest.approx(bbox_max)
+
+
+MIRRORED = {"extrusion": (0, 0, -1)}
+
+
+def import_from_modelspace(add_entity):
+    """Import what add_entity adds to the modelspace of a new DXF document"""
+    doc = ezdxf.new()
+    add_entity(doc.modelspace())
+    stream = StringIO()
+    doc.write(stream)
+    stream.seek(0)
+    return import_dxf(stream)
+
+
+@pytest.mark.parametrize(
+    "add_entity, bbox_min, bbox_max",
+    [
+        pytest.param(
+            lambda msp: msp.add_arc((20, 5), 10, 0, 90, dxfattribs=MIRRORED),
+            (-30, 5, 0),
+            (-20, 15, 0),
+            id="arc",
+        ),
+        pytest.param(
+            lambda msp: msp.add_circle((20, 5), 7, dxfattribs=MIRRORED),
+            (-27, -2, 0),
+            (-13, 12, 0),
+            id="circle",
+        ),
+        pytest.param(
+            lambda msp: msp.add_circle(
+                (20, 5, 3), 7, dxfattribs={"extrusion": (1, 0, 0)}
+            ),
+            (3, 13, -2),
+            (3, 27, 12),
+            id="circle-side-view",
+        ),
+        pytest.param(
+            # center and major axis are WCS, only the direction of the arc is mirrored
+            lambda msp: msp.add_ellipse(
+                (20, 5), (10, 0), 0.5, 0, math.pi, dxfattribs=MIRRORED
+            ),
+            (10, 0, 0),
+            (30, 5, 0),
+            id="ellipse",
+        ),
+        pytest.param(
+            lambda msp: msp.add_lwpolyline(
+                [(5, 0, 1), (15, 0, 0)], "xyb", dxfattribs=MIRRORED
+            ),
+            (-15, -5, 0),
+            (-5, 0, 0),
+            id="lwpolyline",
+        ),
+        pytest.param(
+            lambda msp: msp.add_polyline2d(
+                [(5, 0, 1), (15, 0, 0)], "xyb", dxfattribs=MIRRORED
+            ),
+            (-15, -5, 0),
+            (-5, 0, 0),
+            id="polyline",
+        ),
+        pytest.param(
+            lambda msp: msp.add_hatch(dxfattribs=MIRRORED).paths.add_polyline_path(
+                [(1, 2), (3, 2), (3, 4), (1, 4)]
+            ),
+            (-3, 2, 0),
+            (-1, 4, 0),
+            id="hatch",
+        ),
+    ],
+)
+def test_import_extrusion_vector(add_entity, bbox_min, bbox_max):
+    """Entities are placed by the coordinate system of their extrusion vector"""
+    result = import_from_modelspace(add_entity)
+    assert len(result) == 1
+    bbox = result[0].bounding_box()
+    assert tuple(bbox.min) == pytest.approx(bbox_min, abs=1e-3)
+    assert tuple(bbox.max) == pytest.approx(bbox_max, abs=1e-3)
+
+
+@pytest.mark.parametrize(
+    "attribs, center, radius",
+    [
+        pytest.param({"xscale": -1}, (80, 5, 0), 7, id="mirrored"),
+        pytest.param(
+            {"xscale": 2, "yscale": 2, "zscale": 2}, (140, 10, 0), 14, id="scaled"
+        ),
+        pytest.param(MIRRORED, (-120, 5, 0), 7, id="extrusion"),
+    ],
+)
+def test_import_block_moves_its_contents(attribs, center, radius):
+    """A mirrored or scaled block moves its contents about the block's origin"""
+
+    def add_entity(msp):
+        msp.doc.blocks.new("PART").add_circle((20, 5), 7)
+        msp.add_blockref("PART", (100, 0), dxfattribs=attribs)
+
+    edge = import_from_modelspace(add_entity)[0].edge()
+    assert tuple(edge.arc_center) == pytest.approx(center)
+    assert edge.radius == pytest.approx(radius)
+
+
+def test_import_block_array_spacing():
+    """The scale of a block applies to its contents, not to the spacing of its array"""
+
+    def add_entity(msp):
+        msp.doc.blocks.new("PART").add_circle((0, 0), 7)
+        attribs = {"xscale": 2, "yscale": 2, "column_count": 2, "column_spacing": 50}
+        msp.add_blockref("PART", (100, 0), dxfattribs=attribs)
+
+    result = import_from_modelspace(add_entity)
+    assert [shape.bounding_box().center().X for shape in result] == pytest.approx(
+        [100, 150]
+    )
+
+
+def test_import_closed_spline():
+    """A closed spline is flagged as periodic but stored with all its knots"""
+    points = [(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0), (0, 0, 0)]
+    knots = [0, 0, 0, 0, 1, 2, 2, 2, 2]
+
+    def add_entities(msp):
+        spline = msp.add_spline(dxfattribs={"flags": 11, "degree": 3})
+        spline.control_points = points
+        spline.knots = knots
+        msp.add_hatch().paths.add_edge_path().add_spline(
+            control_points=[point[:2] for point in points],
+            knot_values=knots,
+            degree=3,
+            periodic=1,
+        )
+
+    result = import_from_modelspace(add_entities)
+    assert len(result) == 2
+    for edge in result:
+        assert edge.is_closed
+        # the knot at the middle of the curve
+        assert tuple(edge.position_at(0.5)) == pytest.approx((7.5, 7.5, 0), abs=1e-3)
 
 
 def test_import_blocks(dxf_dir: Path):

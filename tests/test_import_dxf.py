@@ -301,6 +301,15 @@ def import_from_modelspace(add_entity):
             id="ellipse",
         ),
         pytest.param(
+            # the major axis is kept although it isn't perpendicular to the extrusion
+            lambda msp: msp.add_ellipse(
+                (20, 5), (10, 0), 0.5, 0, math.pi, dxfattribs={"extrusion": (1, 0, 1)}
+            ),
+            (10, 5, 0),
+            (30, 10, 0),
+            id="ellipse-skewed",
+        ),
+        pytest.param(
             lambda msp: msp.add_lwpolyline(
                 [(5, 0, 1), (15, 0, 0)], "xyb", dxfattribs=MIRRORED
             ),

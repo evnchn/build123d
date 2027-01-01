@@ -90,11 +90,12 @@ def process_circle(entity: DXFCircle) -> Edge:
 
 def process_ellipse(entity: DXFEllipse) -> EllipticalCenterArc:
     """Convert ELLIPSE"""
-    # Center and major axis are in WCS, the parameters run around the extrusion vector
+    # Center and axes are in WCS, the parameters run from the major to the minor axis
+    major_axis = entity.dxf.major_axis
     plane = Plane(
-        entity.dxf.center, x_dir=entity.dxf.major_axis, z_dir=entity.dxf.extrusion
+        entity.dxf.center, x_dir=major_axis, z_dir=major_axis.cross(entity.minor_axis)
     )
-    x_radius = entity.dxf.major_axis.magnitude
+    x_radius = major_axis.magnitude
     y_radius = x_radius * entity.dxf.ratio
     start_angle = math.degrees(entity.dxf.start_param)
     arc_size = math.degrees(entity.dxf.end_param - entity.dxf.start_param)

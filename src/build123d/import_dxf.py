@@ -59,7 +59,7 @@ from ezdxf.lldxf.const import DXFStructureError
 from ezdxf.math import angle_to_param, arc_angle_span_deg
 
 from build123d.build_enums import TextAlign
-from build123d.geometry import TOLERANCE, Axis, Pos, Vector, VectorLike
+from build123d.geometry import TOLERANCE, Axis, Plane, Pos, Vector, VectorLike
 from build123d.objects_curve import (
     BSpline,
     CenterArc,
@@ -90,22 +90,22 @@ def process_circle(entity: DXFCircle) -> Edge:
 
 def process_ellipse(entity: DXFEllipse) -> EllipticalCenterArc:
     """Convert ELLIPSE"""
-    center = entity.dxf.center
-    major_axis = entity.dxf.major_axis
-    x_radius = (major_axis[0] ** 2 + major_axis[1] ** 2) ** 0.5
+    # Center and major axis are in WCS, the parameters run around the extrusion vector
+    plane = Plane(
+        entity.dxf.center, x_dir=entity.dxf.major_axis, z_dir=entity.dxf.extrusion
+    )
+    x_radius = entity.dxf.major_axis.magnitude
     y_radius = x_radius * entity.dxf.ratio
-    rotation = math.degrees(math.atan2(major_axis[1], major_axis[0]))
     start_angle = math.degrees(entity.dxf.start_param)
     arc_size = math.degrees(entity.dxf.end_param - entity.dxf.start_param)
     arc_size = (arc_size + 360.0) % 360.0
 
-    return EllipticalCenterArc(
-        center=center,
+    return plane * EllipticalCenterArc(
+        center=(0, 0),
         x_radius=x_radius,
         y_radius=y_radius,
         start_angle=start_angle,
         arc_size=arc_size,
-        rotation=rotation,
     )
 
 
@@ -138,16 +138,13 @@ def process_insert(entity, doc):
                         column_index * column_spacing,
                         row_index * row_spacing,
                         0,
-                    )
-                    array_offset = Vector(
-                        array_offset.X * scale_factors[0],
-                        array_offset.Y * scale_factors[1],
-                        array_offset.Z * scale_factors[2],
                     ).rotate(Axis.Z, rotation_angle)
                     # INSERT places the block definition base point at insert_point.
                     # Normalize block geometry to that local origin before scaling/rotation.
                     transformed_entity = entity_object.translate(-block_base_point)
-                    transformed_entity = scale(transformed_entity, scale_factors)
+                    transformed_entity = scale(
+                        transformed_entity, scale_factors, about=(0, 0, 0)
+                    )
                     transformed_entity = transformed_entity.rotate(
                         Axis.Z, rotation_angle
                     )
@@ -294,7 +291,6 @@ def _convert_hatch_edge(edge, z_value: float) -> Edge:
             knots=edge.knot_values,
             degree=edge.degree,
             weights=edge.weights if edge.weights else None,
-            periodic=bool(edge.periodic),
         )
     raise ValueError(f"Unsupported HATCH edge type: {type(edge).__name__}")
 
@@ -349,15 +345,14 @@ def process_spline(entity: DXFSpline) -> Edge:
     knots = list(entity.knots)
     weights = list(entity.weights)
     degree = entity.dxf.degree
-    periodic = bool(entity.dxf.flags & 2)
 
+    # The periodic flag is ignored: DXF stores all the knots of a periodic spline too
     if control_points and knots:
         return BSpline(
             control_points=control_points,
             knots=knots,
             degree=degree,
             weights=weights if weights else None,
-            periodic=periodic,
         )
 
     start_tangent = entity.dxf.get("start_tangent")
@@ -455,6 +450,19 @@ entity_dispatch: dict[str, Callable] = {
     "TRACE": process_solid_trace_3dface,
 }
 
+# Entities stored in the object coordinate system (OCS) given by their extrusion vector,
+# which is (0, 0, -1) for many mirrored entities. SOLID and TRACE are also OCS entities
+# but process_solid_trace_3dface already returns them in WCS.
+OCS_ENTITIES = {
+    "ARC",
+    "CIRCLE",
+    "HATCH",
+    "INSERT",
+    "LWPOLYLINE",
+    "POLYLINE",
+    "TEXT",
+}
+
 
 def _flatten_import_result(new_object) -> list[Shape]:
     """Normalize handler results into a flat list of shapes."""
@@ -478,7 +486,13 @@ def _process_entity(entity, doc) -> list[Shape]:
         new_object = entity_dispatch[dxftype](entity, doc)
     else:
         new_object = entity_dispatch[dxftype](entity)
-    return _flatten_import_result(new_object)
+    shapes = _flatten_import_result(new_object)
+
+    if dxftype in OCS_ENTITIES and entity.ocs().transform:
+        ocs = entity.ocs()
+        ocs_plane = Plane((0, 0, 0), x_dir=ocs.ux, z_dir=ocs.uz)
+        shapes = [ocs_plane * shape for shape in shapes]
+    return shapes
 
 
 def import_dxf(dxf_file: str | PathLike | TextIO | BinaryIO) -> ShapeList:
